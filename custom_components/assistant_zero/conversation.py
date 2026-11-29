@@ -12,7 +12,7 @@ from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from . import DOMAIN
-from .client import AccessDenied, BridgeError, converse
+from .client import AccessDenied, BridgeError, converse_turn
 from .catalog import assistants
 from .transport import request as bridge_request, CatalogUnsupported
 
@@ -156,10 +156,12 @@ class ZeroConversation(conversation.ConversationEntity):
         async def request(method, path, data):
             return await bridge_request(self.hass, settings, method, path, data)
 
+        continue_conversation = False
         try:
             origin = request_origin(self.hass, user_input.device_id, user)
-            output = await converse(request, user_input.text, satellite_id, ha_user_id=user_id, origin=origin, assistant_id=None if self._coordinator and self._coordinator.data.get(self.assistant_id, {}).get("legacy") else self.assistant_id)
-            response.async_set_speech(output)
+            turn = await converse_turn(request, user_input.text, satellite_id, ha_user_id=user_id, origin=origin, assistant_id=None if self._coordinator and self._coordinator.data.get(self.assistant_id, {}).get("legacy") else self.assistant_id)
+            response.async_set_speech(turn.output)
+            continue_conversation = turn.continue_conversation
         except AccessDenied:
             response.async_set_error(
                 intent.IntentResponseErrorCode.UNKNOWN,
@@ -170,4 +172,8 @@ class ZeroConversation(conversation.ConversationEntity):
                 intent.IntentResponseErrorCode.UNKNOWN,
                 "No pude confirmar la respuesta de Zero. Si pediste una acción, comprueba su resultado antes de repetirla.",
             )
-        return conversation.ConversationResult(response=response, conversation_id=conversation_id)
+        return conversation.ConversationResult(
+            response=response,
+            conversation_id=conversation_id,
+            continue_conversation=continue_conversation,
+        )

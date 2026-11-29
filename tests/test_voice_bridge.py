@@ -54,3 +54,15 @@ class VoiceBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await client.converse(request, "Hi", ha_user_id="a" * 32), "Personal reply")
         self.assertNotIn("satellite_id", request.call_args_list[0].args[2])
         self.assertEqual(request.call_args_list[0].args[2]["ha_user_id"], "a" * 32)
+
+    async def test_converse_turn_reads_continue_conversation_flag(self):
+        for payload, expected in [
+            ({"status": "done", "output": "¿Cómo estás?", "continue_conversation": True}, True),
+            ({"status": "done", "output": "¿Cómo estás?", "continueConversation": True}, True),
+            ({"status": "done", "output": "Listo.", "continue_conversation": False}, False),
+            ({"status": "done", "output": "Listo."}, False),
+        ]:
+            request = AsyncMock(side_effect=[{"jobId": JOB}, payload])
+            turn = await client.converse_turn(request, "Hola", "assist_satellite.test")
+            self.assertEqual(turn.output, payload["output"])
+            self.assertEqual(turn.continue_conversation, expected)
