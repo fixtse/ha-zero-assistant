@@ -7,7 +7,7 @@ import aiohttp
 from homeassistant.components import conversation
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
-from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er, intent
+from homeassistant.helpers import area_registry as ar, chat_session, device_registry as dr, entity_registry as er, intent
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -47,6 +47,22 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
 
 ORIGIN_ENTITIES = 30
+
+TIMER_INTENTS = {
+    intent.INTENT_START_TIMER,
+    intent.INTENT_CANCEL_TIMER,
+    intent.INTENT_CANCEL_ALL_TIMERS,
+    intent.INTENT_INCREASE_TIMER,
+    intent.INTENT_DECREASE_TIMER,
+    intent.INTENT_PAUSE_TIMER,
+    intent.INTENT_UNPAUSE_TIMER,
+    intent.INTENT_TIMER_STATUS,
+}
+
+
+def skip_non_timer_intents(result):
+    """Leave other commands and delayed assistant tasks on the Zero route."""
+    return result.intent.name not in TIMER_INTENTS or "conversation_command" in result.entities
 
 
 def request_origin(hass, device_id, user):
@@ -152,6 +168,21 @@ class ZeroConversation(conversation.ConversationEntity):
         if not allowed:
             response.async_set_error(intent.IntentResponseErrorCode.UNKNOWN, "Este dispositivo no tiene acceso a Zero.")
             return conversation.ConversationResult(response=response, conversation_id=conversation_id)
+
+        # Let Assist manage countdowns on the device that heard the request.
+        # The configured Zero satellite is an identity route, not a timer target.
+        if user_input.device_id:
+            with (
+                chat_session.async_get_chat_session(self.hass, user_input.conversation_id) as session,
+                conversation.async_get_chat_log(self.hass, session, user_input) as chat_log,
+            ):
+                timer_response = await conversation.async_handle_intents(
+                    self.hass, user_input, chat_log, intent_filter=skip_non_timer_intents
+                )
+                if timer_response is not None:
+                    return conversation.ConversationResult(
+                        response=timer_response, conversation_id=session.conversation_id
+                    )
 
         async def request(method, path, data):
             return await bridge_request(self.hass, settings, method, path, data)
