@@ -7,11 +7,13 @@ from homeassistant.components import websocket_api
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose, async_set_assistant_option
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import area_registry as ar, device_registry as dr, entity_registry as er
 from homeassistant.helpers.service import async_get_all_descriptions
 
 ENTITY = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
 SERVICE = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
 BROAD_TARGETS = {"area_id", "device_id", "floor_id", "label_id", "target"}
+NOTIFICATION_DOMAINS = {"notify", "assist_satellite", "media_player", "tts"}
 
 
 def permitted(hass, user, entity_id, policy=POLICY_READ):
@@ -103,6 +105,67 @@ async def _entities(hass, connection, msg):
     offset, limit = msg["offset"], msg["limit"]
     connection.send_result(msg["id"], {"items": items[offset:offset + limit], "total": len(items),
                                       "next_offset": offset + limit if offset + limit < len(items) else None})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "assistant_zero/assist/notification_destinations",
+    vol.Optional("search", default=""): vol.All(str, vol.Length(max=200)),
+    vol.Optional("domains", default=list(sorted(NOTIFICATION_DOMAINS))): [vol.In(NOTIFICATION_DOMAINS)],
+    vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
+    vol.Optional("limit", default=20): vol.All(int, vol.Range(min=1, max=50)),
+})
+@websocket_api.async_response
+async def _notification_destinations(hass, connection, msg):
+    entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
+    search = msg["search"].casefold().strip()
+    items = []
+    for state in hass.states.async_all(msg["domains"]):
+        if not permitted(hass, connection.user, state.entity_id, POLICY_CONTROL):
+            continue
+        entry = entities.async_get(state.entity_id)
+        device = devices.async_get(entry.device_id) if entry and entry.device_id else None
+        area_id = (entry.area_id if entry else None) or (device.area_id if device else None)
+        area = areas.async_get_area(area_id) if area_id else None
+        item = {"id": state.entity_id, "name": str(state.name)[:200],
+                "device": ((device.name_by_user or device.name or "")[:200] if device else ""),
+                "room": (area.name[:200] if area else "")}
+        if any(search in value.casefold() for value in item.values()):
+            items.append(item)
+    items.sort(key=lambda item: (item["room"].casefold(), item["name"].casefold(), item["id"]))
+    offset, limit = msg["offset"], msg["limit"]
+    connection.send_result(msg["id"], {"items": items[offset:offset + limit], "total": len(items),
+                                      "next_offset": offset + limit if offset + limit < len(items) else None})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "assistant_zero/assist/send_notification",
+    vol.Required("entity_id"): vol.Match(r"^(notify|assist_satellite|media_player)\.[a-z0-9_]+$"),
+    vol.Optional("tts_entity_id"): vol.Match(r"^tts\.[a-z0-9_]+$"),
+    vol.Required("message"): vol.All(str, vol.Length(min=1, max=4000)),
+})
+@websocket_api.async_response
+async def _send_notification(hass, connection, msg):
+    target = msg["entity_id"]
+    domain = target.split(".", 1)[0]
+    tts = msg.get("tts_entity_id")
+    if ((domain == "media_player") != bool(tts)
+            or not all(permitted(hass, connection.user, entity, POLICY_CONTROL)
+                       for entity in ([target, tts] if tts else [target]))):
+        connection.send_error(msg["id"], "not_exposed", "Notification destination is unavailable or not permitted")
+        return
+    message = msg["message"]
+    if tts:
+        service = ("tts", "speak", {"entity_id": tts, "media_player_entity_id": target,
+                                    "message": message, "cache": False})
+    else:
+        service = (domain, "send_message" if domain == "notify" else "announce",
+                   {"entity_id": target, "message": message})
+    try:
+        await hass.services.async_call(*service, blocking=True, context=Context(user_id=connection.user.id))
+    except (ValueError, vol.Invalid, HomeAssistantError):
+        connection.send_error(msg["id"], "notification_failed", "Notification rejected or completion uncertain")
+        return
+    connection.send_result(msg["id"], {"accepted": True})
 
 
 @websocket_api.websocket_command({
@@ -205,5 +268,6 @@ async def _expose_locations(hass, connection, msg):
 
 
 def async_setup_exposure(hass):
-    for command in (_entities, _entity, _services, _call, _check, _expose_locations):
+    for command in (_entities, _entity, _services, _call, _check, _expose_locations,
+                    _notification_destinations, _send_notification):
         websocket_api.async_register_command(hass, command)

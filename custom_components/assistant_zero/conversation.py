@@ -1,5 +1,7 @@
 """Route Assist speech to the existing Zero worker, returning speech to Assist TTS."""
 import logging
+import re
+from dataclasses import replace
 from datetime import timedelta
 import uuid
 
@@ -58,6 +60,11 @@ TIMER_INTENTS = {
     intent.INTENT_UNPAUSE_TIMER,
     intent.INTENT_TIMER_STATUS,
 }
+SPANISH_TIMER_ALIAS = re.compile(r"\b(?:timer|táimer)\b", re.IGNORECASE)
+SPANISH_TIMER_DURATION = re.compile(
+    r"\btemporizador\s+(?=(?:\d+|una?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+"
+    r"(?:horas?|minutos?|segundos?)\b)", re.IGNORECASE
+)
 
 
 def skip_non_timer_intents(result):
@@ -179,6 +186,14 @@ class ZeroConversation(conversation.ConversationEntity):
                 timer_response = await conversation.async_handle_intents(
                     self.hass, user_input, chat_log, intent_filter=skip_non_timer_intents
                 )
+                if timer_response is None and user_input.language.partition("-")[0] == "es":
+                    text = SPANISH_TIMER_ALIAS.sub("temporizador", user_input.text, count=1)
+                    text = SPANISH_TIMER_DURATION.sub("temporizador de ", text, count=1)
+                    if text != user_input.text:
+                        timer_response = await conversation.async_handle_intents(
+                            self.hass, replace(user_input, text=text), chat_log,
+                            intent_filter=skip_non_timer_intents,
+                        )
                 if timer_response is not None:
                     return conversation.ConversationResult(
                         response=timer_response, conversation_id=session.conversation_id
