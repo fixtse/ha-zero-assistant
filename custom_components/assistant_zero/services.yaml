@@ -1,0 +1,29 @@
+control_timer:
+  name: Control Zero timer
+  description: Pause, resume, stop, or add one minute to a timer in a shared Zero profile.
+  fields:
+    entity_id:
+      name: Timer feed
+      description: The sensor for the Zero profile that owns this timer.
+      required: true
+      selector:
+        entity:
+          filter:
+            - domain: sensor
+              integration: assistant_zero
+    timer_id:
+      name: Timer ID
+      description: The timer_id shown in the feed's timers attribute.
+      required: true
+      selector:
+        text:
+    action:
+      name: Action
+      required: true
+      selector:
+        select:
+          options:
+            - pause
+            - resume
+            - cancel
+            - add_minute

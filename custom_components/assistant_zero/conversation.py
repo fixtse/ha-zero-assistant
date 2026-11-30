@@ -60,11 +60,41 @@ TIMER_INTENTS = {
     intent.INTENT_UNPAUSE_TIMER,
     intent.INTENT_TIMER_STATUS,
 }
-SPANISH_TIMER_ALIAS = re.compile(r"\b(?:timer|táimer)\b", re.IGNORECASE)
+TIMER_ALIAS = re.compile(r"\b(?:time[- ]?er|táimer|timer)\b", re.IGNORECASE)
 SPANISH_TIMER_DURATION = re.compile(
-    r"\btemporizador\s+(?=(?:\d+|una?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)\s+"
-    r"(?:horas?|minutos?|segundos?)\b)", re.IGNORECASE
+    r"\btemporizador\s+(?=(?:\d+|[a-záéíóú]+)\s+(?:horas?|minutos?|segundos?)\b)",
+    re.IGNORECASE,
 )
+ENGLISH_TIMER_DURATION = re.compile(
+    r"^\s*timer[\s,:]+(?=(?:\d+|[a-z-]+)\s+(?:hours?|minutes?|seconds?)\b)",
+    re.IGNORECASE,
+)
+SHORT_TIMER = re.compile(
+    r"(?:timer|temporizador)(?:\s+de)?[\s,:]+(\d+)\s*"
+    r"(hours?|minutes?|seconds?|horas?|minutos?|segundos?)[.!?]*",
+    re.IGNORECASE,
+)
+TIMER_UNITS = {
+    "hour": ("hour", "hora"), "hora": ("hour", "hora"),
+    "minute": ("minute", "minuto"), "minuto": ("minute", "minuto"),
+    "second": ("second", "segundo"), "segundo": ("second", "segundo"),
+}
+
+
+def normalize_timer(text, language):
+    """Normalize short start requests without rewriting delayed commands."""
+    spanish = language.partition("-")[0] == "es"
+    text = TIMER_ALIAS.sub("temporizador" if spanish else "timer", text, count=1)
+    short = SHORT_TIMER.fullmatch(text.strip())
+    if short:
+        amount, unit = short.groups()
+        english_unit, spanish_unit = TIMER_UNITS[unit.lower().removesuffix("s")]
+        if spanish:
+            return f"temporizador de {amount} {spanish_unit}{'' if amount == '1' else 's'}"
+        return f"set a {amount} {english_unit} timer"
+    if spanish:
+        return SPANISH_TIMER_DURATION.sub("temporizador de ", text, count=1)
+    return ENGLISH_TIMER_DURATION.sub("set a timer for ", text, count=1)
 
 
 def skip_non_timer_intents(result):
@@ -178,20 +208,24 @@ class ZeroConversation(conversation.ConversationEntity):
 
         # Let Assist manage countdowns on the device that heard the request.
         # The configured Zero satellite is an identity route, not a timer target.
-        if user_input.device_id:
+        timer_input = user_input
+        if not timer_input.device_id and timer_input.satellite_id:
+            origin_satellite = registry.async_get(timer_input.satellite_id)
+            if origin_satellite and origin_satellite.domain == "assist_satellite":
+                timer_input = replace(timer_input, device_id=origin_satellite.device_id)
+        if timer_input.device_id:
             with (
                 chat_session.async_get_chat_session(self.hass, user_input.conversation_id) as session,
-                conversation.async_get_chat_log(self.hass, session, user_input) as chat_log,
+                conversation.async_get_chat_log(self.hass, session, timer_input) as chat_log,
             ):
                 timer_response = await conversation.async_handle_intents(
-                    self.hass, user_input, chat_log, intent_filter=skip_non_timer_intents
+                    self.hass, timer_input, chat_log, intent_filter=skip_non_timer_intents
                 )
-                if timer_response is None and user_input.language.partition("-")[0] == "es":
-                    text = SPANISH_TIMER_ALIAS.sub("temporizador", user_input.text, count=1)
-                    text = SPANISH_TIMER_DURATION.sub("temporizador de ", text, count=1)
-                    if text != user_input.text:
+                if timer_response is None:
+                    text = normalize_timer(timer_input.text, timer_input.language)
+                    if text != timer_input.text:
                         timer_response = await conversation.async_handle_intents(
-                            self.hass, replace(user_input, text=text), chat_log,
+                            self.hass, replace(timer_input, text=text), chat_log,
                             intent_filter=skip_non_timer_intents,
                         )
                 if timer_response is not None:
