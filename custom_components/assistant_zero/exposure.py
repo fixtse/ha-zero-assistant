@@ -111,6 +111,7 @@ async def _entities(hass, connection, msg):
     vol.Required("type"): "assistant_zero/assist/notification_destinations",
     vol.Optional("search", default=""): vol.All(str, vol.Length(max=200)),
     vol.Optional("domains", default=list(sorted(NOTIFICATION_DOMAINS))): [vol.In(NOTIFICATION_DOMAINS)],
+    vol.Optional("assignment", default=False): bool,
     vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
     vol.Optional("limit", default=20): vol.All(int, vol.Range(min=1, max=50)),
 })
@@ -118,9 +119,13 @@ async def _entities(hass, connection, msg):
 async def _notification_destinations(hass, connection, msg):
     entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
     search = msg["search"].casefold().strip()
+    user = connection.user
+    assign = (msg.get("assignment", False) and user is not None and user.is_admin
+              and user.is_active and not user.system_generated)
     items = []
     for state in hass.states.async_all(msg["domains"]):
-        if not permitted(hass, connection.user, state.entity_id, POLICY_CONTROL):
+        if not (permitted(hass, user, state.entity_id, POLICY_CONTROL)
+                or (assign and user.permissions.check_entity(state.entity_id, POLICY_CONTROL))):
             continue
         entry = entities.async_get(state.entity_id)
         device = devices.async_get(entry.device_id) if entry and entry.device_id else None
@@ -267,7 +272,38 @@ async def _expose_locations(hass, connection, msg):
     connection.send_result(msg["id"], {"exposed": hidden})
 
 
+@websocket_api.websocket_command({
+    vol.Required("type"): "assistant_zero/assist/expose_notification_destinations",
+    vol.Required("entity_ids"): vol.All(
+        [vol.Match(r"^(notify|assist_satellite|media_player|tts)\.[a-z0-9_]+$")],
+        vol.Length(min=1, max=20),
+    ),
+    vol.Optional("confirmed", default=False): bool,
+})
+@websocket_api.async_response
+async def _expose_notification_destinations(hass, connection, msg):
+    user = connection.user
+    ids = list(dict.fromkeys(msg["entity_ids"]))
+    if (user is None or not user.is_active or user.system_generated
+            or any(hass.states.get(entity) is None or not user.permissions.check_entity(entity, POLICY_CONTROL) for entity in ids)):
+        connection.send_error(msg["id"], "destination_unavailable", "Notification destination is unavailable or not permitted for this user")
+        return
+    hidden = [entity for entity in ids if not async_should_expose(hass, "conversation", entity)]
+    if not hidden:
+        connection.send_result(msg["id"], {"exposed": []})
+        return
+    if not user.is_admin:
+        connection.send_error(msg["id"], "admin_required", "Ask a Home Assistant administrator to expose these entities to Assist")
+        return
+    if not msg["confirmed"]:
+        connection.send_result(msg["id"], {"confirmationRequired": hidden})
+        return
+    for entity in hidden:
+        async_set_assistant_option(hass, "conversation", entity, "should_expose", True)
+    connection.send_result(msg["id"], {"exposed": hidden})
+
+
 def async_setup_exposure(hass):
     for command in (_entities, _entity, _services, _call, _check, _expose_locations,
-                    _notification_destinations, _send_notification):
+                    _expose_notification_destinations, _notification_destinations, _send_notification):
         websocket_api.async_register_command(hass, command)
