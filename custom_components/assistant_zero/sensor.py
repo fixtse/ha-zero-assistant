@@ -1,5 +1,4 @@
-"""Expose Zero's running countdowns to Room Companion as onx.timer.v1."""
-import json
+"""Expose Zero countdowns as a Home Assistant state and attributes."""
 import logging
 from datetime import timedelta
 
@@ -7,52 +6,55 @@ import aiohttp
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity, DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from . import DOMAIN
 from .client import BridgeError
 from .transport import request
 
 _LOGGER = logging.getLogger(__name__)
-_MAX_STATE_BYTES = 255
 
 
-def timer_state(payload):
-    """Encode the next timer and as many entries as the HA state limit permits."""
-    entries = [
-        ["Zero · " + timer["name"][:40], int(timer["duration"]), int(timer["remaining"]), int(timer["active"])]
-        for timer in payload["timers"][:8]
-    ]
+def duration_text(seconds):
+    hours, minutes = divmod(seconds, 3600)
+    minutes, seconds = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}"
+
+
+def timer_state(payload, observed):
+    """Project the ordered Zero countdowns into the Room Companion attributes."""
+    entries = payload["timers"][:8]
+    timers = []
+    for timer in entries:
+        duration = int(timer["duration"])
+        remaining = int(timer["remaining"])
+        end = observed + timedelta(seconds=remaining) if timer["active"] else None
+        timers.append({
+            "label": timer["name"][:80],
+            "status": "active" if timer["active"] else "paused",
+            "duration": duration_text(duration),
+            "remaining": duration_text(remaining),
+            "fire_time": end.timestamp() if end else None,
+            "local_time_iso": end.isoformat() if end else None,
+        })
     next_timer = entries[0] if entries else None
-    snapshot = {
-        "schema": "onx.timer.v1",
-        "state": ("active" if next_timer[3] else "paused") if next_timer else "idle",
-        "name": next_timer[0] if next_timer else "",
-        "duration": next_timer[1] if next_timer else 0,
-        "remaining": next_timer[2] if next_timer else 0,
-        "count": int(payload["count"]),
-        "timers": [],
-    }
-    def encode():
-        return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
-
-    if len(encode().encode()) > _MAX_STATE_BYTES:
-        snapshot["name"] = "Zero"
-    for row in entries:
-        snapshot["timers"].append(row)
-        if len(encode().encode()) <= _MAX_STATE_BYTES:
-            continue
-        row[0] = "Zero"
-        if len(encode().encode()) <= _MAX_STATE_BYTES:
-            continue
-        snapshot["timers"].pop()
-        break
-    return encode()
+    return (
+        timers[0]["status"] if timers else "idle",
+        {
+            "name": timers[0]["label"] if timers else "",
+            "duration": int(next_timer["duration"]) if next_timer else 0,
+            "remaining": int(next_timer["remaining"]) if next_timer else 0,
+            "count": int(payload["count"]),
+            "timers": timers,
+        },
+    )
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     async def load():
         try:
-            return timer_state(await request(hass, entry.data, "GET", "/v1/voice/panel-timers"))
+            payload = await request(hass, entry.data, "GET", "/v1/voice/panel-timers")
+            return timer_state(payload, dt_util.utcnow().replace(microsecond=0))
         except (BridgeError, TimeoutError, aiohttp.ClientError, KeyError, TypeError, ValueError) as error:
             raise UpdateFailed("Cannot read Zero countdowns") from error
 
@@ -82,7 +84,11 @@ class ZeroTimers(CoordinatorEntity, SensorEntity):
 
     @property
     def native_value(self):
-        return self.coordinator.data
+        return self.coordinator.data[0] if self.coordinator.data else None
+
+    @property
+    def extra_state_attributes(self):
+        return self.coordinator.data[1] if self.coordinator.data else None
 
     @property
     def available(self):
