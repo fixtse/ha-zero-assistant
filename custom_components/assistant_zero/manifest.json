@@ -1,7 +1,7 @@
 {
   "domain": "assistant_zero",
   "name": "ZeroSE",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "documentation": "https://github.com/fixtse/ha-zero-assistant",
   "dependencies": [
     "conversation",

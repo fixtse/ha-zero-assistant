@@ -13,7 +13,27 @@ from homeassistant.helpers.service import async_get_all_descriptions
 ENTITY = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
 SERVICE = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
 BROAD_TARGETS = {"area_id", "device_id", "floor_id", "label_id", "target"}
-NOTIFICATION_DOMAINS = {"notify", "assist_satellite", "media_player", "tts"}
+NOTIFICATION_DOMAINS = {"notify", "assist_satellite", "media_player", "tts", "panel"}
+PANEL_ID = re.compile(r"^panel\.([a-f0-9]{32})$")
+DEVICE_ID = re.compile(r"^[a-f0-9]{32}$")
+
+
+def is_admin(user):
+    return user is not None and user.is_admin and user.is_active and not user.system_generated
+
+
+async def panel_notification_devices(hass, user):
+    """Ask Room Companion which of its configured devices accept messages."""
+    if (not is_admin(user)
+            or not hass.services.has_service("room_companion", "notification_devices")):
+        return set()
+    result = await hass.services.async_call(
+        "room_companion", "notification_devices", {},
+        blocking=True, return_response=True, context=Context(user_id=user.id),
+    )
+    return {device_id for device_id in (result or {}).get("device_ids", [])
+            if isinstance(device_id, str) and DEVICE_ID.fullmatch(device_id)}
+
 
 
 def permitted(hass, user, entity_id, policy=POLICY_READ):
@@ -120,20 +140,33 @@ async def _notification_destinations(hass, connection, msg):
     entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
     search = msg["search"].casefold().strip()
     user = connection.user
-    assign = (msg.get("assignment", False) and user is not None and user.is_admin
-              and user.is_active and not user.system_generated)
+    assign = msg.get("assignment", False) and is_admin(user)
     items = []
-    for state in hass.states.async_all(msg["domains"]):
+    panels = await panel_notification_devices(hass, user) if "panel" in msg["domains"] else set()
+    domains = set(msg["domains"]) - {"panel"}
+    for state in hass.states.async_all(domains) if domains else ():
         if not (permitted(hass, user, state.entity_id, POLICY_CONTROL)
                 or (assign and user.permissions.check_entity(state.entity_id, POLICY_CONTROL))):
             continue
         entry = entities.async_get(state.entity_id)
         device = devices.async_get(entry.device_id) if entry and entry.device_id else None
+        if entry and entry.platform == "room_companion" and device and device.id in panels:
+            continue
         area_id = (entry.area_id if entry else None) or (device.area_id if device else None)
         area = areas.async_get_area(area_id) if area_id else None
         item = {"id": state.entity_id, "name": str(state.name)[:200],
                 "device": ((device.name_by_user or device.name or "")[:200] if device else ""),
                 "room": (area.name[:200] if area else "")}
+        if any(search in value.casefold() for value in item.values()):
+            items.append(item)
+    for device_id in panels:
+        device = devices.async_get(device_id)
+        if device is None:
+            continue
+        name = (device.name_by_user or device.name or device_id)[:200]
+        area = areas.async_get_area(device.area_id) if device.area_id else None
+        item = {"id": f"panel.{device_id}", "device_id": device_id, "name": name,
+                "device": name, "room": area.name[:200] if area else ""}
         if any(search in value.casefold() for value in item.values()):
             items.append(item)
     items.sort(key=lambda item: (item["room"].casefold(), item["name"].casefold(), item["id"]))
@@ -144,27 +177,32 @@ async def _notification_destinations(hass, connection, msg):
 
 @websocket_api.websocket_command({
     vol.Required("type"): "assistant_zero/assist/send_notification",
-    vol.Required("entity_id"): vol.Match(r"^(notify|assist_satellite|media_player)\.[a-z0-9_]+$"),
+    vol.Exclusive("entity_id", "destination"): vol.Match(r"^(notify|assist_satellite|media_player)\.[a-z0-9_]+$"),
+    vol.Exclusive("device_id", "destination"): vol.Match(DEVICE_ID),
     vol.Optional("tts_entity_id"): vol.Match(r"^tts\.[a-z0-9_]+$"),
     vol.Required("message"): vol.All(str, vol.Length(min=1, max=4000)),
 })
 @websocket_api.async_response
 async def _send_notification(hass, connection, msg):
-    target = msg["entity_id"]
-    domain = target.split(".", 1)[0]
+    target = msg.get("entity_id")
+    device_id = msg.get("device_id")
     tts = msg.get("tts_entity_id")
-    if ((domain == "media_player") != bool(tts)
-            or not all(permitted(hass, connection.user, entity, POLICY_CONTROL)
-                       for entity in ([target, tts] if tts else [target]))):
+    message = msg["message"]
+    if device_id and not target and not tts and device_id in await panel_notification_devices(hass, connection.user):
+        service = ("room_companion", "show_message", {"device_id": device_id, "message": message})
+    elif (target and not device_id and (target.startswith("media_player.") == bool(tts))
+          and all(permitted(hass, connection.user, entity, POLICY_CONTROL)
+                  for entity in ([target, tts] if tts else [target]))):
+        domain = target.split(".", 1)[0]
+        if tts:
+            service = ("tts", "speak", {"entity_id": tts, "media_player_entity_id": target,
+                                        "message": message, "cache": False})
+        else:
+            service = (domain, "send_message" if domain == "notify" else "announce",
+                       {"entity_id": target, "message": message})
+    else:
         connection.send_error(msg["id"], "not_exposed", "Notification destination is unavailable or not permitted")
         return
-    message = msg["message"]
-    if tts:
-        service = ("tts", "speak", {"entity_id": tts, "media_player_entity_id": target,
-                                    "message": message, "cache": False})
-    else:
-        service = (domain, "send_message" if domain == "notify" else "announce",
-                   {"entity_id": target, "message": message})
     try:
         await hass.services.async_call(*service, blocking=True, context=Context(user_id=connection.user.id))
     except (ValueError, vol.Invalid, HomeAssistantError):
@@ -275,7 +313,7 @@ async def _expose_locations(hass, connection, msg):
 @websocket_api.websocket_command({
     vol.Required("type"): "assistant_zero/assist/expose_notification_destinations",
     vol.Required("entity_ids"): vol.All(
-        [vol.Match(r"^(notify|assist_satellite|media_player|tts)\.[a-z0-9_]+$")],
+        [vol.Any(vol.Match(r"^(notify|assist_satellite|media_player|tts)\.[a-z0-9_]+$"), vol.Match(PANEL_ID))],
         vol.Length(min=1, max=20),
     ),
     vol.Optional("confirmed", default=False): bool,
@@ -284,11 +322,18 @@ async def _expose_locations(hass, connection, msg):
 async def _expose_notification_destinations(hass, connection, msg):
     user = connection.user
     ids = list(dict.fromkeys(msg["entity_ids"]))
+    panels = {item for item in ids if PANEL_ID.fullmatch(item)}
+    if panels:
+        available = await panel_notification_devices(hass, user)
+        if any(item.removeprefix("panel.") not in available for item in panels):
+            connection.send_error(msg["id"], "destination_unavailable", "Room Companion panel is unavailable or not permitted")
+            return
+    entities = [item for item in ids if item not in panels]
     if (user is None or not user.is_active or user.system_generated
-            or any(hass.states.get(entity) is None or not user.permissions.check_entity(entity, POLICY_CONTROL) for entity in ids)):
+            or any(hass.states.get(entity) is None or not user.permissions.check_entity(entity, POLICY_CONTROL) for entity in entities)):
         connection.send_error(msg["id"], "destination_unavailable", "Notification destination is unavailable or not permitted for this user")
         return
-    hidden = [entity for entity in ids if not async_should_expose(hass, "conversation", entity)]
+    hidden = [entity for entity in entities if not async_should_expose(hass, "conversation", entity)]
     if not hidden:
         connection.send_result(msg["id"], {"exposed": []})
         return
