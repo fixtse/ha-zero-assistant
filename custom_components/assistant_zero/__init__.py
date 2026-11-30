@@ -4,6 +4,7 @@ from homeassistant.const import Platform
 from homeassistant.helpers import config_validation as cv
 
 DOMAIN = "assistant_zero"
+PLATFORMS = [Platform.CONVERSATION, Platform.SENSOR]
 CONFIG_SCHEMA = vol.Schema({
     DOMAIN: vol.Schema({
         vol.Required("url"): cv.url,
@@ -34,7 +35,7 @@ async def async_setup_entry(hass, entry):
     from .rules import async_setup_rules
     if entry.data.get("callback_url") and entry.data.get("callback_token"):
         await async_setup_rules(hass, entry.data)
-    await hass.config_entries.async_forward_entry_setups(entry, [Platform.CONVERSATION])
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
@@ -45,4 +46,4 @@ async def async_unload_entry(hass, entry):
     manager = hass.data.pop("assistant_rules", None)
     if manager is not None:
         await manager.stop()
-    return await hass.config_entries.async_unload_platforms(entry, [Platform.CONVERSATION])
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
