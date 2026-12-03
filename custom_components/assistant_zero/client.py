@@ -35,7 +35,9 @@ async def converse_turn(request, text, satellite_id=None, timeout=290, ha_user_i
         identity["assistant_id"] = assistant_id
     if origin:
         identity["origin"] = origin
-    query = "?ha_user_id=" + ha_user_id if ha_user_id else ""
+    query = "?wait_ms=10000"
+    if ha_user_id:
+        query += "&ha_user_id=" + ha_user_id
     async with asyncio.timeout(timeout):
         accepted = await request("POST", "/v1/voice/turns", {
             "request_id": str(uuid.uuid4()), "text": text, **identity,
@@ -53,7 +55,8 @@ async def converse_turn(request, text, satellite_id=None, timeout=290, ha_user_i
                 )
             if result["status"] not in ("pending", "running"):
                 raise BridgeError("Turn failed")
-            await asyncio.sleep(0.5)
+            if result.get("long_poll") is not True:
+                await asyncio.sleep(0.5)
 
 
 async def converse(request, text, satellite_id=None, timeout=290, ha_user_id=None, assistant_id=None, origin=None):

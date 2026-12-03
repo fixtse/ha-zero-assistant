@@ -110,17 +110,35 @@ async def exposed_services(hass, user):
 @websocket_api.websocket_command({
     vol.Required("type"): "assistant_zero/assist/entities",
     vol.Optional("search", default=""): vol.All(str, vol.Length(max=200)),
+    vol.Optional("domain"): vol.All(str, vol.Length(max=64), vol.Match(r"^[a-z_]+$")),
+    vol.Optional("area"): vol.All(str, vol.Length(min=1, max=200)),
+    vol.Optional("state"): vol.All(str, vol.Length(min=1, max=255)),
     vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
     vol.Optional("limit", default=20): vol.All(int, vol.Range(min=1, max=50)),
 })
 @websocket_api.async_response
 async def _entities(hass, connection, msg):
-    search = msg["search"].lower()
-    items = [{"entity_id": state.entity_id,
-              "name": str(state.attributes.get("friendly_name", state.entity_id))[:200]}
-             for state in hass.states.async_all()
-             if permitted(hass, connection.user, state.entity_id)
-             and search in (state.entity_id + " " + str(state.attributes.get("friendly_name", ""))).lower()]
+    search = msg["search"].casefold()
+    domain = msg.get("domain")
+    state_filter = msg.get("state")
+    area_filter = msg.get("area", "").casefold()
+    entities, devices, areas = er.async_get(hass), dr.async_get(hass), ar.async_get(hass)
+    items = []
+    for state in hass.states.async_all(domain):
+        if state_filter is not None and state.state != state_filter:
+            continue
+        if search not in (state.entity_id + " " + state.name).casefold():
+            continue
+        if not permitted(hass, connection.user, state.entity_id):
+            continue
+        entry = entities.async_get(state.entity_id)
+        device = devices.async_get(entry.device_id) if entry and entry.device_id else None
+        area_id = (entry.area_id if entry else None) or (device.area_id if device else None)
+        area = areas.async_get_area(area_id) if area_id else None
+        if area_filter and not (area and area_filter in {area.id.casefold(), area.name.casefold()}):
+            continue
+        items.append({"entity_id": state.entity_id, "name": state.name[:200],
+                      "state": state.state, "area": area.name[:200] if area else None})
     items.sort(key=lambda item: item["entity_id"])
     offset, limit = msg["offset"], msg["limit"]
     connection.send_result(msg["id"], {"items": items[offset:offset + limit], "total": len(items),
